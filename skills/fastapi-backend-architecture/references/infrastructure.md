@@ -7,11 +7,11 @@ Use the project's existing dependency injection style. These examples use FastAP
 ```python
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, HTTPException, status
 
+from my_app.app.dependencies import ProjectServiceDep
 from my_app.app.projects.exceptions import ProjectNotFoundException
 from my_app.app.projects.schemas import ProjectCreate, ProjectRead
-from my_app.app.projects.service import ProjectService, get_project_service
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
@@ -19,7 +19,7 @@ router = APIRouter(prefix="/projects", tags=["projects"])
 @router.post("/", status_code=status.HTTP_201_CREATED)
 async def create_project(
     project: ProjectCreate,
-    service: ProjectService = Depends(get_project_service),
+    service: ProjectServiceDep,
 ) -> ProjectRead:
     return await service.create_project(project)
 
@@ -27,7 +27,7 @@ async def create_project(
 @router.get("/{project_id}")
 async def get_project(
     project_id: UUID,
-    service: ProjectService = Depends(get_project_service),
+    service: ProjectServiceDep,
 ) -> ProjectRead:
     try:
         return await service.get_project(project_id)
@@ -65,34 +65,43 @@ async def get_async_session() -> AsyncIterator[AsyncSession]:
         yield session
 ```
 
-Place the repository provider in the feature repository module:
+Place all request-scoped providers in `app/dependencies.py`, each paired with an `Annotated` alias:
 
 ```python
+from collections.abc import AsyncIterator
+from typing import Annotated
+
 from fastapi import Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from my_app.app.projects.repository import ProjectRepository
+from my_app.app.projects.service import ProjectService
 from my_app.database.postgresql import get_async_session
 
 
-async def get_project_repository(
-    session: AsyncSession = Depends(get_async_session),
-) -> "ProjectRepository":
+async def get_request_session() -> AsyncIterator[AsyncSession]:
+    async for session in get_async_session():
+        yield session
+
+
+AsyncSessionDep = Annotated[AsyncSession, Depends(get_request_session)]
+
+
+def get_project_repository(session: AsyncSessionDep) -> ProjectRepository:
     return ProjectRepository(session)
+
+
+ProjectRepositoryDep = Annotated[ProjectRepository, Depends(get_project_repository)]
+
+
+def get_project_service(repository: ProjectRepositoryDep) -> ProjectService:
+    return ProjectService(repository)
+
+
+ProjectServiceDep = Annotated[ProjectService, Depends(get_project_service)]
 ```
 
-Place the service provider in the feature service module:
-
-```python
-from fastapi import Depends
-
-from my_app.app.projects.repository import ProjectRepository, get_project_repository
-
-
-async def get_project_service(
-    project_repository: ProjectRepository = Depends(get_project_repository),
-) -> "ProjectService":
-    return ProjectService(project_repository)
-```
+Endpoints depend on the aliases, never on providers or sessions.
 
 ## Database Session
 

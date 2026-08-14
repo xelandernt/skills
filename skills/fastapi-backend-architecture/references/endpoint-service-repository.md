@@ -23,46 +23,49 @@ Repository
 
 ## Dependency Providers
 
-Prefer feature-local provider functions. Put the repository provider in `repository.py`, the service provider in `service.py`, and inject only the service from endpoints. Shared resources such as database sessions remain in infrastructure modules.
+Keep all request-scoped providers in one `app/dependencies.py` and export each through an `Annotated` alias. Repository and service classes stay in their feature modules; only the wiring moves to the dependencies module.
 
 ```python
-# repository.py
+# app/dependencies.py
+from typing import Annotated
+
 from fastapi import Depends
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from my_app.database.postgresql import get_async_session
+from my_app.app.projects.repository import ProjectRepository
+from my_app.app.projects.service import ProjectService
 
 
-async def get_project_repository(
-    session: AsyncSession = Depends(get_async_session),
-) -> "ProjectRepository":
+def get_project_repository(session: AsyncSessionDep) -> ProjectRepository:
     return ProjectRepository(session)
 
 
+ProjectRepositoryDep = Annotated[ProjectRepository, Depends(get_project_repository)]
+
+
+def get_project_service(repository: ProjectRepositoryDep) -> ProjectService:
+    return ProjectService(repository)
+
+
+ProjectServiceDep = Annotated[ProjectService, Depends(get_project_service)]
+```
+
+```python
+# app/projects/repository.py
 class ProjectRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 ```
 
 ```python
-# service.py
-from fastapi import Depends
-
-from my_app.app.projects.repository import ProjectRepository, get_project_repository
-
-
-async def get_project_service(
-    project_repository: ProjectRepository = Depends(get_project_repository),
-) -> "ProjectService":
-    return ProjectService(project_repository)
-
-
+# app/projects/service.py
 class ProjectService:
     def __init__(self, project_repository: ProjectRepository) -> None:
         self.project_repository = project_repository
 ```
 
-For a synchronous SQLAlchemy project, use the same provider shape with `Session` and a sync repository/service body.
+Endpoints import only the aliases, never the providers or lower layers.
+
+For a synchronous SQLAlchemy project, the alias pattern is unchanged: the session alias yields a `Session` and the provider bodies are the same plain `def` functions.
 
 ## Pattern: Simple Create
 
@@ -73,7 +76,7 @@ Endpoint accepts a create schema and delegates. Service enforces business rules.
 @router.post("/", status_code=status.HTTP_201_CREATED)
 async def create_project(
     project: ProjectCreate,
-    service: ProjectService = Depends(get_project_service),
+    service: ProjectServiceDep,
 ) -> ProjectRead:
     return await service.create_project(project)
 
@@ -104,7 +107,7 @@ Keep the not-found rule in the service. The endpoint translates it to `HTTPExcep
 @router.get("/{project_id}")
 async def get_project(
     project_id: UUID,
-    service: ProjectService = Depends(get_project_service),
+    service: ProjectServiceDep,
 ) -> ProjectRead:
     try:
         return await service.get_project(project_id)
@@ -138,9 +141,9 @@ Endpoint obtains the authenticated user. Service passes the user or tenant conte
 # endpoints.py
 @router.get("/")
 async def list_projects(
-    user: CurrentUser = Depends(get_current_user),
+    user: CurrentUserDep,
     pagination: Pagination = Depends(),
-    service: ProjectService = Depends(get_project_service),
+    service: ProjectServiceDep,
 ) -> Page[ProjectRead]:
     return await service.list_projects(user_id=user.id, pagination=pagination)
 
@@ -179,7 +182,7 @@ When a request touches multiple systems, the endpoint still calls one service me
 @router.post("/{project_id}/archive", status_code=status.HTTP_202_ACCEPTED)
 async def archive_project(
     project_id: UUID,
-    service: ProjectService = Depends(get_project_service),
+    service: ProjectServiceDep,
 ) -> ProjectRead:
     return await service.archive_project(project_id)
 
@@ -225,7 +228,7 @@ Avoid mixing all layers in an endpoint:
 @router.post("/")
 async def create_project(
     project: ProjectCreate,
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSessionDep,
 ):
     project_db = ProjectDB(**project.model_dump())
     session.add(project_db)
