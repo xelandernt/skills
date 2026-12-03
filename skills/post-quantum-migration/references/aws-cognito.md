@@ -1,0 +1,71 @@
+# AWS post-quantum migration: Amazon Cognito
+
+Snapshot: **December 3, 2026**. [AWS confidentiality readiness](https://aws.amazon.com/security/post-quantum-cryptography/aws-pq-readiness-confidentiality/) documents TLS policies that **prefer hybrid post-quantum key exchange on custom user pool domains**. It does not establish support across Cognito. Keep TLS key establishment, server certificate authentication, token and assertion signatures, and user authentication separate. See also [AWS per-hop support](aws.md) and [AWS IaC](aws-iac.md).
+
+## Map the actual endpoints
+
+The hostnames below are commercial-partition examples. Check the actual Region, partition, endpoint variant, and network route used by each caller.
+
+| Surface | Connection to inventory | Hybrid TLS evidence |
+| --- | --- | --- |
+| **Regional prefix domain** | Browser → `<prefix>.auth.<region>.amazoncognito.com` for managed login (or hosted UI classic); app/backend → the same login host for OAuth endpoints it actually uses. AWS owns the hostname and TLS configuration; there is no custom-domain policy selector for this endpoint. | **Not verified** by the custom-domain readiness entry. |
+| **Custom user pool domain** | Browser or OAuth client → `auth.example.com`, with DNS pointing to the Cognito-provided CloudFront alias target. Use the actual custom hostname for SNI. Cognito provisions and AWS manages the distribution. | **Capability/config only** until observed on this viewer leg. No conclusion about CloudFront's onward service leg. |
+| **OIDC discovery and JWKS** | OIDC client, authorizer, or JWT verifier → the configured user pool **issuer**, not the login domain. Original issuer: `https://cognito-idp.<region>.amazonaws.com/<pool-id>`; updated issuer: `https://issuer-cognito-idp.<primary-region>.amazonaws.com/<pool-id>`. Discover `/.well-known/openid-configuration` under the issuer path and use its `jwks_uri` for public keys. | **Not verified** by a login-domain check. The original issuer can share a hostname with the standard user pool API; discovery/JWKS are still different operations with potentially different callers and routes. |
+| **User pool service API (`cognito-idp`)** | SDK/CLI → e.g. `cognito-idp.<region>.amazonaws.com` for local user auth (`InitiateAuth`, challenge responses), administration (`DescribeUserPool`), or API-based M2M (`GetClientToken`) if used. This is not the domain's `/oauth2/token` endpoint. | **Not verified** by a custom-domain policy. Verify the SDK's effective endpoint, including FIPS, dual-stack, or overrides where applicable. |
+| **Identity pool service API (`cognito-identity`)** | SDK → e.g. `cognito-identity.<region>.amazonaws.com` for `GetId` / `GetCredentialsForIdentity`. An identity pool brokers temporary AWS credentials from supported identities (including user pool tokens) and can also allow guests. It is not a user directory, managed-login host, or user pool JWT issuer. Inventory any client-side STS call and subsequent AWS API calls separately. | **Not verified** by user pool evidence. |
+
+[User pool domains](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-assign-domain.html) · [Login and API models](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-userpools-server-contract-reference.html) · [Issuer and federation endpoints](https://docs.aws.amazon.com/cognito/latest/developerguide/federation-endpoints.html) · [Cognito service endpoints](https://docs.aws.amazon.com/general/latest/gr/cognito.html) · [Identity pools](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-identity.html)
+
+Map browser `/oauth2/authorize` and redirects separately from the token caller (`/oauth2/token` for code redemption, refresh, or OAuth client credentials, as applicable). Include `/oauth2/userInfo` and the application's callback/API when used. If a pool has both login domains, AWS documents that discovery advertises the custom domain for the OIDC endpoints; confirm the actual metadata and the URLs callers use rather than assuming traffic has moved. Discovery is not token issuance, and a cached JWKS does not require a fetch on every verification.
+
+## Custom domain: what you can configure
+
+Set the policy **through Cognito** (console or `CreateUserPoolDomain` / `UpdateUserPoolDomain`, `CustomDomainConfig.SecurityPolicy`). The policy selects the viewer-side TLS floor and cipher policy, not a required key exchange group. [Cognito custom domains and minimum TLS](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-add-custom-domain.html) · [API policy values](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_CustomDomainConfigType.html) · [CloudFront viewer protocols, ciphers, and groups](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/secure-connections-supported-viewer-protocols-ciphers.html)
+
+| Cognito policy value | What it means |
+| --- | --- |
+| `TLS_V1_3_2025` | Requires TLS 1.3. AWS documents hybrid preference, not hybrid enforcement: TLS 1.3 can still negotiate a classical group. Validate client compatibility before choosing this floor. |
+| `TLS_V1_2_2021` | AWS's recommended compatibility policy: hybrid-capable with a compatible TLS 1.3 peer, but permits TLS 1.2 fallback. |
+| `TLS_V1` | Legacy TLS 1.0 floor; avoid. Not accepted for managed login (`ManagedLoginVersion: 2`). |
+
+The public ACM certificate in `us-east-1` supplies the custom domain's TLS server identity; its ARN, certificate algorithm, or a successful certificate rotation is **not** evidence of hybrid key exchange or PQ authentication. Although the custom-domain setup can require CloudFront permissions, do not try to edit or import the generated distribution as your own. Cognito exposes the above policy, not direct CloudFront viewer/origin controls, group pinning, or logging controls. If a customer CDN, load balancer, or reverse proxy terminates TLS, **client → proxy** and **proxy → Cognito** are separate connections. A hybrid viewer result on your proxy proves nothing about its upstream connection; use that upstream client's evidence and preserve SNI, hostname, and certificate verification.
+
+### Exact IaC fields (TypeScript)
+
+| Schema checked | Existing domain resource and relevant fields |
+| --- | --- |
+| [CloudFormation](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-properties-cognito-userpooldomain-customdomainconfigtype.html) | `AWS::Cognito::UserPoolDomain.Properties.CustomDomainConfig.{CertificateArn,SecurityPolicy}`. Use Cognito strings such as `TLS_V1_3_2025`, not CloudFront strings such as `TLSv1.3_2025`. `ManagedLoginVersion` is a separate branding setting. |
+| AWS CDK `aws-cdk-lib@2.278.0` | [L1 `aws_cognito.CfnUserPoolDomain`](https://docs.aws.amazon.com/cdk/api/v2/docs/aws-cdk-lib.aws_cognito.CfnUserPoolDomain.CustomDomainConfigTypeProperty.html): `customDomainConfig: { certificateArn, securityPolicy }`. The L2 [`UserPoolDomain` custom domain options](https://docs.aws.amazon.com/cdk/api/v2/docs/aws-cdk-lib.aws_cognito.CustomDomainOptions.html) expose `customDomain: { domainName, certificate }`, not `securityPolicy`. For an existing L2, set `Properties.CustomDomainConfig.SecurityPolicy` on its `CfnUserPoolDomain` child with `addOverride`; preserve the existing certificate and verify synthesized output. |
+| [Pulumi AWS Native](https://github.com/pulumi/pulumi-aws-native/releases/tag/v1.86.0) `@pulumi/aws-native@1.86.0` | `awsNative.cognito.UserPoolDomain` takes `customDomainConfig: { certificateArn, securityPolicy }`. |
+| [Pulumi AWS Classic](https://www.pulumi.com/registry/packages/aws/api-docs/cognito/userpooldomain/) `@pulumi/aws@7.55.0` | `aws.cognito.UserPoolDomain` accepts top-level `certificateArn` and `managedLoginVersion` but has no policy input in this pin. Check newer SDK **and provider plugin** schemas before using a new field. Do not invent a property, dual-manage the resource, or replace it just to set the policy. |
+
+These are declaration/schema checks, not a deployment test. Check your lockfiles and inspect `cdk synth` or `pulumi preview --diff` before proposing a change; confirm live configuration separately.
+
+## Signatures, federation, and user authentication
+
+- **User pool ID and access JWTs:** Cognito signs both with `RS256` (RSA with SHA-256, 2048-bit RSA keys), using **different Cognito-managed signing keys** for ID and access tokens. Pin `RS256`, the configured issuer, and its trusted JWKS source. Cache public keys by issuer and `kid`; handle rotation without letting arbitrary `kid` values cause unbounded outbound fetches (coalesce or rate-limit refreshes). Do not use token-supplied key URLs. Verify the signature, exact issuer, expiry, and `token_use`. See [AWS's verifier refresh limits](https://github.com/awslabs/aws-jwt-verify#rate-limiting). Check ID token `aud` against the app client; for access tokens check `client_id`, required scopes, and resource `aud` when resource binding is used. Do not substitute ID tokens for access tokens. Neither ACM, a TLS policy, nor an application KMS signing key changes Cognito's JWT algorithm; the reviewed Cognito interfaces do not expose a PQ JWT signing knob. [AWS JWT verification](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-using-tokens-verifying-a-jwt.html) · [Access token keys and claims](https://docs.aws.amazon.com/cognito/latest/developerguide/amazon-cognito-user-pools-using-the-access-token.html)
+- **Federated user pool sign-in:** Cognito is the SAML service provider or OIDC relying party upstream, and the OIDC issuer to your app downstream. Inventory browser → IdP and browser → Cognito (e.g. `/saml2/idpresponse` or `/oauth2/idpresponse`) and Cognito → IdP metadata, token, JWKS, or user-info calls where applicable. Inventory SAML assertion/response signing and any assertion encryption or request-signing certificates separately from TLS; do the same for upstream OIDC token signatures and keys. Hybrid on the custom domain does not upgrade the external IdP legs or signatures. A federated identity pool is a separate credential exchange, not this hosted sign-in flow. [User pool federation](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-identity-federation.html) · [Federation endpoints](https://docs.aws.amazon.com/cognito/latest/developerguide/federation-endpoints.html)
+- **Local user sign-in:** `USER_SRP_AUTH` uses SRP password proofs instead of sending the password to Cognito; `USER_PASSWORD_AUTH` (client API) and `ADMIN_USER_PASSWORD_AUTH` (admin API) send the password in the request over TLS. `USER_AUTH` can offer choice-based factors such as passwords and WebAuthn passkeys where configured and supported. Passkeys change the user-authentication mechanism, not the TLS group or user pool JWT signatures; do not assume passkey algorithms are post-quantum. Check the WebAuthn relying party ID and existing passkey compatibility before changing a domain. These API flows do not sign in federated IdP users. [InitiateAuth](https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_InitiateAuth.html) · [Authentication flows](https://docs.aws.amazon.com/cognito/latest/developerguide/authentication.html) · [Domain and passkey RP ID](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-assign-domain.html)
+
+## Read-only checks and optional negotiation evidence
+
+1. Start with deployed IaC, DNS, and the application's configured endpoints. With approved read access and a current CLI, check the domain description and issuer type. `$domain` is the FQDN for a custom domain and **only the prefix** for a prefix domain; use its owning Region (the primary Region to describe a replica pool's prefix). A null field is not evidence that hybrid is off or on. [DescribeUserPoolDomain](https://docs.aws.amazon.com/cli/latest/reference/cognito-idp/describe-user-pool-domain.html) · [DescribeUserPool](https://docs.aws.amazon.com/cli/latest/reference/cognito-idp/describe-user-pool.html)
+
+   ```sh
+   aws cognito-idp describe-user-pool-domain --region "$region" --domain "$domain" \
+     --query 'DomainDescription.{Pool:UserPoolId,Status:Status,Branding:ManagedLoginVersion,Alias:CloudFrontDistribution,Policy:CustomDomainConfig.SecurityPolicy}'
+   aws cognito-idp describe-user-pool --region "$region" --user-pool-id "$pool_id" \
+     --query 'UserPool.{Prefix:Domain,CustomDomain:CustomDomain,IssuerType:IssuerConfiguration.Type}'
+   ```
+
+2. **Opt in only if the result will inform a decision.** From an approved representative route, use a fresh, credential-free TLS handshake with a build of OpenSSL that supports `X25519MLKEM768`. Set `$host` to the actual in-scope hostname (not the generated CloudFront alias). This example tests a direct TCP/TLS path, not a browser's QUIC path or an explicit application proxy. Use the correct local CA trust configuration; never bypass verification. No HTTP request or sign-in is needed.
+
+   ```sh
+   openssl s_client -connect "$host:443" -servername "$host" \
+     -verify_hostname "$host" -verify_return_error -tls1_3 \
+     -groups X25519MLKEM768 -brief </dev/null
+   ```
+
+   Record the verified peer/hostname, route, time, tool version, TLS version, and **negotiated group**. A successful verified handshake with this sole offered group demonstrates capability on that connection; a TLS 1.3 version, cipher name, or configured policy alone does not. A failed handshake alone is inconclusive; first rule out client build, trust, and routing issues. This forced-group probe cannot show that normal clients prefer hybrid or that classical fallback is blocked. Use sanitized evidence from the real client and each termination leg before claiming workload coverage. Leave untested surfaces **not verified**.
+
+Do not collect raw CLI debug output, HTTP traces, packet captures with TLS key logs, or sensitive auth logs for these checks. Never log passwords, passkey/SRP challenge material, app client secrets, authorization headers or codes, cookies, ID/access/refresh tokens, SAML assertions, AWS credentials, or TLS session secrets. Keep only the configuration or handshake fields needed for the finding.
